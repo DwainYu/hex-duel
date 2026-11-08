@@ -113,12 +113,22 @@ export function assertEventStructure(events: BattleEvent[]): void {
  * - I2 无非法占格：UnitMoved 的目标格在该 tick 开始时未被占用，且本 tick 未被
  *   更高序（先结算的）单位占用；from 与重放位置一致；
  * - I3 目标有效：每条 Attack 的目标在该 tick 开始时存活（同 tick 死亡 = 已提交必中，合法）；
- * - I4 死亡不可攻击：UnitDied 之后不再出现对该 unitId 的 Attack
- *   （同 tick 的 Attack 全部先于 UnitDied，按 sequence 判定）；
+ * - I4 死亡不可攻击（I4 主体句，targetId 方向）：UnitDied 之后不再出现对该 unitId
+ *   的 Attack（同 tick 的 Attack 全部先于 UnitDied，按 sequence 判定；
+ *   "对该 unitId 的 Attack" 按 targetId 读法——见规格"已提交攻击必中"条款，
+ *   攻击方同 tick 战死的已提交攻击仍命中，attackerId 读法与之矛盾）；
+ * - 死亡后生命周期（§结算顺序 3 推导的生命周期约束，非 I4 主体句本身）：死亡结算
+ *   后单位退出行动序（"移出棋盘"），不再发起 Attack；同 tick 已提交攻击合法
+ *   （结算顺序 2 的伤害汇总先于死亡结算 3，其事件必先于该单位的 UnitDied）；
  * - I9 每目标每 tick 至多一条 HpChanged；hpBefore 链与初始 HP 一致；
  *   hpAfter = hpBefore − totalDamage；hpAfter ≤ 0 ⇒ 该 tick 存在对应 UnitDied；
+ *   另按规格 §结算顺序 2（"按目标汇总本 tick 全部已提交攻击的伤害；每个受伤目标
+ *   产生一条 HpChanged"）与 §事件 schema（Attack 不含 HP 字段——统一伤害由
+ *   HpChanged 记录）推导检查：收到已提交攻击的目标恰有一条 HpChanged，且其
+ *   totalDamage 等于该 tick 对应 Attack.damage 之和；无攻击来源的 HpChanged 违规；
  * - I10 无目标不行动：从未分配目标、以及 TargetCleared 之后到下一条 TargetAssigned
- *   之前，不产生该单位的 Attack / UnitMoved。
+ *   之前，不产生该单位的 Attack / UnitMoved（强于字面的"从未分配"部分由四态
+ *   决策表推导：四个状态全部以"存在当前目标"为前提）。
  */
 export function checkReplayInvariants(input: SimulationInput, events: BattleEvent[]): void {
   const positions = new Map<string, AxialCoord>();
@@ -226,6 +236,26 @@ export function checkReplayInvariants(input: SimulationInput, events: BattleEven
             );
           }
         }
+        // 死亡后生命周期约束（§结算顺序 3"移出棋盘"推导；非 I4 主体句——I4 主体句
+        // 为上方 targetId 方向）：已死亡单位退出行动序，不再发起 Attack。同 tick 的
+        // 已提交攻击合法（结算顺序 2 伤害汇总先于 3 死亡结算，事件必先于其 UnitDied
+        // ——按 sequence 断言）。
+        const attackerDeath = diedAt.get(event.attackerId);
+        if (attackerDeath) {
+          // 跨 tick：死亡 tick 之后的攻击 = 死亡后行为，非法（死亡记录无论在流中
+          // 何处出现，遍历到本 Attack 时均已登记——diedAt 只会"未登记"（攻击先于
+          // 死亡事件，合法的同 tick 已提交攻击）或"已登记"（本条款），无漏检路径）。
+          assert.ok(
+            attackerDeath.tick >= event.tick,
+            `死亡后行为 tick ${event.tick}：已死亡单位 ${event.attackerId}（于 tick ${attackerDeath.tick} 死亡）仍发起 Attack`,
+          );
+          if (attackerDeath.tick === event.tick) {
+            assert.ok(
+              event.sequence < attackerDeath.sequence,
+              `死亡后行为 tick ${event.tick}：${event.attackerId} 的 Attack 未先于其自身 UnitDied`,
+            );
+          }
+        }
         break;
       }
       case "HpChanged": {
@@ -273,6 +303,40 @@ export function checkReplayInvariants(input: SimulationInput, events: BattleEven
         `I9：${event.unitId} 在 tick ${event.tick} hpAfter ≤ 0 却无 UnitDied`,
       );
     }
+  }
+  // I9 补充（规格 §结算顺序 2 + §事件 schema 推导，非新增编号）：
+  // totalDamage = 该目标该 tick 全部已提交 Attack.damage 之和；每个收到攻击的目标
+  // 恰有一条 HpChanged；无攻击来源的 HpChanged 违规（伤害唯一记录在 HpChanged）。
+  type HpChanged = Extract<BattleEvent, { type: "HpChanged" }>;
+  const attackSumByTargetTick = new Map<string, number>();
+  for (const event of ofType(events, "Attack")) {
+    const key = `${event.targetId}@${event.tick}`;
+    attackSumByTargetTick.set(key, (attackSumByTargetTick.get(key) ?? 0) + event.damage);
+  }
+  const hpByKey = new Map<string, HpChanged[]>();
+  for (const event of ofType(events, "HpChanged")) {
+    const key = `${event.unitId}@${event.tick}`;
+    const list = hpByKey.get(key) ?? [];
+    list.push(event);
+    hpByKey.set(key, list);
+  }
+  for (const [key, total] of attackSumByTargetTick) {
+    const list = hpByKey.get(key);
+    assert.ok(
+      list !== undefined && list.length === 1,
+      `I9（结算顺序 2）：${key} 收到已提交攻击但 HpChanged 缺失或多条（实际 ${list?.length ?? 0} 条）`,
+    );
+    assert.equal(
+      list[0]!.totalDamage,
+      total,
+      `I9（结算顺序 2）：${key} 的 HpChanged.totalDamage 与该 tick 已提交 Attack.damage 之和（${total}）不一致`,
+    );
+  }
+  for (const key of hpByKey.keys()) {
+    assert.ok(
+      attackSumByTargetTick.has(key),
+      `I9（事件 schema）：${key} 的 HpChanged 无任何已提交攻击来源`,
+    );
   }
   // I6：同一攻击者相邻两次 Attack 间隔 ≥ attackCooldownTicks
   const ticksByAttacker = new Map<string, number[]>();
